@@ -40,12 +40,25 @@ Stop-ScheduledTask -TaskName $TASK_NAME -ErrorAction SilentlyContinue
 Remove-Item "$stateDir\paused-until-reboot", "$stateDir\autostart-off", "$stateDir\update-available" -Force -ErrorAction SilentlyContinue
 
 if ($Uninstall) {
+    # Режим «только через прокси»: вернуть прокси Windows и settings.json Claude Code, пока скрипт ещё на месте
+    $isProxyRestored = $true
+    if (Test-Path $installedScriptPath) {
+        $global:LASTEXITCODE = 0
+        & $installedScriptPath -RestoreProxy
+        $isProxyRestored = $LASTEXITCODE -eq 0
+    }
     Unregister-ScheduledTask -TaskName $TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $UPDATE_TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -Group $RULE_GROUP -ErrorAction SilentlyContinue
     auditpol /set /subcategory:$FIREWALL_CONNECTION_AUDIT_GUID /failure:disable | Out-Null
-    Remove-Item (@($installDir, $stateDir) + $menuShortcutPaths) -Recurse -Force -ErrorAction SilentlyContinue
+    # Не вернули настройки — папку с резервными копиями оставляем, иначе прежний прокси потерялся бы
+    $removedPaths = @($installDir) + $menuShortcutPaths + @(if ($isProxyRestored) { $stateDir })
+    Remove-Item $removedPaths -Recurse -Force -ErrorAction SilentlyContinue
     'Claude kill-switch удалён.'
+    if (-not $isProxyRestored) {
+        "Не удалось вернуть прокси Windows или settings.json Claude Code. Прежние значения — в $stateDir" +
+            ' (system-proxy-backup.json, claude-env-backup.txt): верните их вручную в «Параметры → Сеть → Прокси» и в settings.json.'
+    }
     Read-Host 'Нажмите Enter, чтобы закрыть окно'
     return
 }

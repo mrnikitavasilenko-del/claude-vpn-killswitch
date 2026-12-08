@@ -6,6 +6,12 @@ export type KillSwitchStatus = {
   tunnel: string
   ruleCount: number
   version: string
+  // С 0.5.0, режим «только через прокси». proxy — «сервер:порт» без логина; exitIp — только когда режим работает
+  proxyOnly?: boolean
+  requireVpn?: boolean
+  proxy?: string | null
+  exitIp?: string | null
+  forwarder?: 'running' | 'blocked' | 'stopped' | null
 }
 
 // Shaped виден внутри declare module 'claude-code' без import: контракт должен быть самодостаточным
