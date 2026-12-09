@@ -5,6 +5,7 @@ param([switch]$Uninstall)
 
 $TASK_NAME = 'Claude kill-switch'
 $UPDATE_TASK_NAME = 'Claude kill-switch update'
+$DESKTOP_TASK_NAME = 'Claude kill-switch desktop'
 $RULE_GROUP = 'Claude kill-switch'
 $installDir = "$env:ProgramFiles\ClaudeKillSwitch"
 # Сторож работает с правами администратора, поэтому лежит там, куда без админа не записать
@@ -49,6 +50,7 @@ if ($Uninstall) {
     }
     Unregister-ScheduledTask -TaskName $TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $UPDATE_TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $DESKTOP_TASK_NAME -Confirm:$false -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -Group $RULE_GROUP -ErrorAction SilentlyContinue
     auditpol /set /subcategory:$FIREWALL_CONNECTION_AUDIT_GUID /failure:disable | Out-Null
     # Не вернули настройки — папку с резервными копиями оставляем, иначе прежний прокси потерялся бы
@@ -96,6 +98,15 @@ $updateTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-Time
     -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $UPDATE_TASK_NAME -Action $updateTaskAction -Principal $taskPrincipal `
     -Settings $updateTaskSettings -Force | Out-Null
+
+# Задача запуска десктопа с переменными прокси (режим «только через прокси»): её запускает сторож.
+# Без прав администратора — иначе десктоп работал бы от админа
+$desktopTaskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$watcherArgs -StartDesktop"
+$desktopTaskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+$desktopTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $DESKTOP_TASK_NAME -Action $desktopTaskAction -Principal $desktopTaskPrincipal `
+    -Settings $desktopTaskSettings -Force | Out-Null
 
 $shell = New-Object -ComObject WScript.Shell
 foreach ($menuShortcutPath in $menuShortcutPaths) {

@@ -10,12 +10,13 @@
 #   её запускает кнопка «Обновить») — ставит сам; без прав — запускает эту задачу.
 # С -LoadOnly — только объявить функции (окно так загружает их в фоновый поток).
 # С -RestoreProxy — вернуть прокси Windows и settings.json Claude Code, как до режима «только через прокси» (для удаления).
+# С -StartDesktop — запустить десктоп с переменными прокси для его Node (задача «Claude kill-switch desktop», без админа).
 param([switch]$Menu, [switch]$OpenMenu, [switch]$StartInstall, [switch]$Status, [switch]$Json, [switch]$Update, [switch]$LoadOnly,
-      [switch]$RestoreProxy)
+      [switch]$RestoreProxy, [switch]$StartDesktop)
 
 # Версия = тег релиза на GitHub без «v». Кнопка «Обновить» ставит только релизы. Плагин и /killswitch install
 # берут код из ветки main — поэтому в main только готовое к выпуску
-$VERSION = '0.5.0'
+$VERSION = '0.5.1'
 $GITHUB_REPO = 'mrnikitavasilenko-del/claude-vpn-killswitch'
 $LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
 $LATEST_RELEASE_ZIP_URL = "https://github.com/$GITHUB_REPO/releases/latest/download/claude-vpn-killswitch.zip"
@@ -29,6 +30,8 @@ $UPDATE_DOWNLOAD_TIMEOUT_S = 60
 $TASK_NAME = 'Claude kill-switch'
 # Ставит обновление с правами администратора. Запустить задачу может и обычный пользователь — без окна UAC
 $UPDATE_TASK_NAME = 'Claude kill-switch update'
+# Запускает десктоп от пользователя без прав администратора: сторож от админа запустил бы его тоже от админа
+$DESKTOP_TASK_NAME = 'Claude kill-switch desktop'
 $RULE_GROUP = 'Claude kill-switch'
 $POLL_PERIOD_S = 5
 $MENU_REFRESH_PERIOD_MS = 5000
@@ -70,6 +73,11 @@ $FORWARDER_PORT = 47128
 $FORWARDER_URL = "http://127.0.0.1:$FORWARDER_PORT"
 $PAC_URL = "$FORWARDER_URL/proxy.pac"
 $CLAUDE_ENV_PROXY_NAMES = 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'
+# Корпоративные настройки десктопа; писать сюда может только администратор (сторож)
+$DESKTOP_POLICY_KEY = 'HKCU:\SOFTWARE\Policies\Claude'
+$DESKTOP_UPDATE_EXE_PATH = "$env:LOCALAPPDATA\AnthropicClaude\Update.exe"
+# Exe десктопа (Squirrel) в журнале блокировок: \device\...\anthropicclaude\app-<версия>\claude.exe
+$DESKTOP_EXE_IN_AUDIT_PATTERN = '\\anthropicclaude\\app-[^\\]+\\claude\.exe$'
 $EXIT_CHECK_PERIOD_MIN = 5
 # Сторож пишет состояние каждые 5 с — старше 30 с значит, что сторож (и локальный прокси) не работает
 $PROXY_STATE_STALE_S = 30
@@ -171,7 +179,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
-// Слушает 127.0.0.1: CONNECT и обычные http:// запросы (Claude Code, десктоп через PAC) ведёт туннелем
+// Слушает 127.0.0.1: CONNECT, http:// и https:// без CONNECT (Claude Code, десктоп) ведёт туннелем
 // через прокси пользователя, по /proxy.pac отдаёт PAC для настроек прокси Windows
 public class KsProxy {
     const int TimeoutMs = 15000;
@@ -324,27 +332,38 @@ public class KsProxy {
             }
             string hostPort;
             byte[] firstRequest = null;
+            // Задан — к серверу TLS ставим мы сами (https-запрос пришёл без CONNECT)
+            string originTlsHost = null;
             if (method == "CONNECT") {
                 hostPort = target;
             } else if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
-                // Обычный HTTP: тот же запрос прокси-серверу (CONNECT на порт 80 прокси часто запрещают),
-                // со своим логином; после ответа соединение закрываем — следующий запрос может быть к другому хосту
+                // Обычный HTTP: тот же запрос прокси-серверу (CONNECT на порт 80 прокси часто запрещают), со своим логином
                 hostPort = null;
-                StringBuilder request = new StringBuilder(lines[0] + "\r\n");
-                for (int i = 1; i < lines.Length; i++) {
-                    string name = lines[i].Split(':')[0].Trim().ToLowerInvariant();
-                    if (name != "proxy-connection" && name != "connection" && name != "keep-alive" && name != "proxy-authorization")
-                        request.Append(lines[i]).Append("\r\n");
-                }
-                if (authorization != null) request.Append("Proxy-Authorization: " + authorization + "\r\n");
-                request.Append("Connection: close\r\n\r\n");
-                firstRequest = Latin1.GetBytes(request.ToString());
+                firstRequest = BuildForwardedRequest(lines[0], lines, authorization == null ? null : "Proxy-Authorization: " + authorization);
+            } else if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+                // axios (мост сессий Code в десктопе) шлёт https через http-прокси без CONNECT — адрес целиком в строке запроса.
+                // Раньше отвечали 400 и закрывали, не дочитав тело, — клиент видел ECONNRESET. Теперь: туннель к серверу,
+                // TLS с проверкой сертификата, запрос в обычной форме. Логин прокси серверу не отдаём
+                Uri originUri = new Uri(target);
+                hostPort = originUri.Host + ":" + originUri.Port;
+                originTlsHost = originUri.IdnHost;
+                firstRequest = BuildForwardedRequest(method + " " + originUri.PathAndQuery + " " + requestLine[2], lines, null);
             } else {
                 await WriteText(clientStream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
             }
             // В C# 5 (его компилирует PowerShell 5.1) нельзя await внутри catch
-            try { upstream = await OpenTunnel(hostPort); } catch { }
+            try {
+                upstream = await OpenTunnel(hostPort);
+                if (originTlsHost != null) {
+                    SslStream originTls = new SslStream(upstream, false);
+                    await WithTimeout(originTls.AuthenticateAsClientAsync(originTlsHost, null, SslProtocols.Tls12, true));
+                    upstream = originTls;
+                }
+            } catch {
+                if (upstream != null) upstream.Dispose();
+                upstream = null;
+            }
             if (upstream == null) {
                 await WriteText(clientStream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
@@ -420,6 +439,20 @@ public class KsProxy {
                 throw new IOException("api.ipify.org не вернул IP");
             return exitIp.ToString();
         }
+    }
+
+    // Запрос дальше по цепочке: без заголовков клиент↔прокси и с Connection: close — следующий запрос
+    // на этом соединении может быть к другому хосту
+    static byte[] BuildForwardedRequest(string firstLine, string[] lines, string extraHeader) {
+        StringBuilder request = new StringBuilder(firstLine + "\r\n");
+        for (int i = 1; i < lines.Length; i++) {
+            string name = lines[i].Split(':')[0].Trim().ToLowerInvariant();
+            if (name != "proxy-connection" && name != "connection" && name != "keep-alive" && name != "proxy-authorization")
+                request.Append(lines[i]).Append("\r\n");
+        }
+        if (extraHeader != null) request.Append(extraHeader + "\r\n");
+        request.Append("Connection: close\r\n\r\n");
+        return Latin1.GetBytes(request.ToString());
     }
 
     static async Task<string> ReadHead(Stream stream) {
@@ -1097,7 +1130,7 @@ function Show-Menu {
         $ui.ProxyOnlySwitch.IsChecked = $state.IsInstalled -and $state.IsProxyOnly
         $ui.ProxyOnlySwitch.IsEnabled = $state.IsInstalled -and ($state.IsProxyOnly -or [bool]$state.UpstreamHostPort)
         $ui.ProxyOnlyCaption.Text = if (-not $state.UpstreamHostPort) { 'Сначала задайте свой прокси и нажмите «Проверить»' }
-                                    elseif ($state.IsProxyOnly) { 'Весь Claude — только через прокси. Запущенный Claude Code перезапустите' }
+                                    elseif ($state.IsProxyOnly) { 'Весь Claude — только через прокси. Запущенные Claude Code и десктоп перезапустите' }
                                     else { 'Десктоп и Claude Code выходят в сеть только через прокси' }
         $ui.RequireVpnSwitch.IsChecked = $state.IsVpnRequired
         $ui.RequireVpnSwitch.IsEnabled = $state.IsInstalled
@@ -1242,6 +1275,10 @@ function Show-Menu {
     & $applyState (Get-KillSwitchState)
     $refresh.NextStartTime = (Get-Date).AddMilliseconds($MENU_REFRESH_PERIOD_MS)
     $refreshTimer.Start()
+    # Сторож проверяет релизы раз в сутки от своего запуска — при открытии окна проверяем сразу.
+    # Флаг подхватит обычный опрос состояния; поток не ждём, он закончится сам (таймаут 10 с)
+    $updateCheck = [powershell]::Create()
+    [void]$updateCheck.AddScript(". '$($PSCommandPath.Replace("'", "''"))' -LoadOnly; [void](Update-AvailableUpdateFlag)").BeginInvoke()
     [void]$window.ShowDialog()
     $refreshTimer.Stop()
     $stateRunspace.Dispose()
@@ -1259,6 +1296,16 @@ if ($OpenMenu) {
 if ($StartInstall) {
     # Без -WindowStyle Hidden: при отказе в UAC install.ps1 пишет об этом и ждёт Enter — в скрытом окне он повис бы
     Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install.ps1`""
+    return
+}
+if ($StartDesktop) {
+    # Мост сессий Code внутри десктопа ходит fetch'ем Node: прокси Windows и egressProxyUrl он не видит, только
+    # переменные окружения (NODE_USE_ENV_PROXY — с Node 24). Десктоп получает их от Update.exe
+    $env:HTTPS_PROXY = $FORWARDER_URL
+    $env:HTTP_PROXY = $FORWARDER_URL
+    $env:NO_PROXY = 'localhost,127.0.0.1,::1'
+    $env:NODE_USE_ENV_PROXY = '1'
+    Start-Process $DESKTOP_UPDATE_EXE_PATH '--processStart claude.exe'
     return
 }
 if ($Update) {
@@ -1361,6 +1408,17 @@ function Set-ForwarderSystemProxy {
     'ok'
 }
 
+# Десктоп по PAC пускал в прокси только домены Claude, а запросы Node его главного процесса (мост сессий Code)
+# PAC не видят вовсе — всё это шло мимо и упиралось в правило. egressProxyUrl — его корпоративная настройка:
+# весь трафик десктопа на локальный прокси. Читается при запуске десктопа. Прокси организации не трогаем
+function Set-ForwarderDesktopPolicy {
+    $currentEgressProxy = (Get-ItemProperty $DESKTOP_POLICY_KEY -ErrorAction SilentlyContinue).egressProxyUrl
+    if ($currentEgressProxy) { return }
+    # Не New-Item -Force: на существующем ключе он стёр бы остальные настройки
+    if (-not (Test-Path $DESKTOP_POLICY_KEY)) { New-Item $DESKTOP_POLICY_KEY -Force | Out-Null }
+    Set-ItemProperty $DESKTOP_POLICY_KEY egressProxyUrl $FORWARDER_URL
+}
+
 # Перед каждой правкой settings.json — копия рядом с меткой времени; без копии не пишем
 function Write-ClaudeSettings($newText) {
     if (Test-Path $claudeSettingsPath) { Copy-Item $claudeSettingsPath "$claudeSettingsPath.bak-$(Get-Date -Format yyyyMMdd-HHmmss)" -Force -ErrorAction Stop }
@@ -1416,6 +1474,9 @@ function Restore-ProxyModeSettings {
             $isRestored = $false
         }
     }
+    if ((Get-ItemProperty $DESKTOP_POLICY_KEY -ErrorAction SilentlyContinue).egressProxyUrl -eq $FORWARDER_URL) {
+        try { Remove-ItemProperty $DESKTOP_POLICY_KEY egressProxyUrl -ErrorAction Stop } catch { $isRestored = $false }
+    }
     Remove-Item $proxyStatePath -ErrorAction SilentlyContinue
     $isRestored
 }
@@ -1432,6 +1493,24 @@ if ($RestoreProxy) {
 function Set-ForwarderVpnGate($proxy, $isVpnRequired, $connectedTunnels) {
     $proxy.VpnInterfaceIndexes = if ($isVpnRequired) { [int[]]@($connectedTunnels | ForEach-Object { $_.ifIndex }) } else { $null }
     $proxy.IsBlocked = $isVpnRequired -and @($connectedTunnels).Count -eq 0
+}
+
+# Десктоп, запущенный ярлыком или автозапуском, — без переменных прокси, и его Node упирается в правило.
+# Если среди заблокированных его главный процесс (без --type=), закрываем десктоп и запускаем задачей с переменными.
+# Процессы, запущенные после нашего перезапуска, не трогаем: значит, не помогло, и по кругу перезапускать нельзя.
+# Возвращает, перезапустили ли
+function Restart-DesktopWithProxyEnv($blockedProcessIds, $lastRestartTime) {
+    if (-not (Test-Path $DESKTOP_UPDATE_EXE_PATH) -or -not (Get-ScheduledTask -TaskName $DESKTOP_TASK_NAME -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $desktopMainProcess = @($blockedProcessIds | ForEach-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$_" -ErrorAction SilentlyContinue } |
+        Where-Object { $_.CommandLine -notmatch '--type=' -and (-not $lastRestartTime -or $_.CreationDate -lt $lastRestartTime) }) |
+        Select-Object -First 1
+    if (-not $desktopMainProcess) { return $false }
+    Get-Process claude -ErrorAction SilentlyContinue | Where-Object Path -eq $desktopMainProcess.ExecutablePath |
+        Stop-Process -Force -PassThru | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    Start-ScheduledTask -TaskName $DESKTOP_TASK_NAME
+    $true
 }
 
 # После перезагрузки пауза снимается
@@ -1452,6 +1531,7 @@ $lastExitIp = (Get-ProxyModeState).LastExitIp
 # Блокировки, случившиеся до запуска сторожа, не показываем
 $lastSeenSecurityRecordId = [long](Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction SilentlyContinue).RecordId
 $lastBlockedToastTime = [datetime]::MinValue
+$lastDesktopRestartTime = $null
 while ($true) {
     try {
         # Защита выключена совсем: снимаем правила и выходим с кодом 0, чтобы планировщик не перезапускал
@@ -1522,6 +1602,7 @@ while ($true) {
                 }
                 $systemProxyState = try { Set-ForwarderSystemProxy } catch { 'error' }
                 $claudeSettingsState = Set-ForwarderClaudeSettings
+                try { Set-ForwarderDesktopPolicy } catch { }
 
                 # Уведомления — по одному на каждое событие. Флаг ставим до показа: сбой уведомления не должен повторять его
                 $isUpstreamDown = -not $forwarder.IsBlocked -and [bool]$forwarder.CheckError
@@ -1580,6 +1661,18 @@ while ($true) {
                 "$($_.Properties[5].Value)" -notmatch $LOCAL_ONLY_DESTINATION_PATTERN -and
                 @($claudeExePathsWithoutDrive | Where-Object { $blockedAppPath.EndsWith($_) }).Count -gt 0
             } | Select-Object -First 1
+            if ($isProxyMode) {
+                $blockedDesktopProcessIds = @($newOutboundBlocks | Where-Object {
+                        "$($_.Properties[1].Value)" -match $DESKTOP_EXE_IN_AUDIT_PATTERN -and
+                        "$($_.Properties[5].Value)" -notmatch $LOCAL_ONLY_DESTINATION_PATTERN } |
+                    ForEach-Object { [int]$_.Properties[0].Value } | Select-Object -Unique)
+                if ($blockedDesktopProcessIds.Count -gt 0 -and (Restart-DesktopWithProxyEnv $blockedDesktopProcessIds $lastDesktopRestartTime)) {
+                    $lastDesktopRestartTime = Get-Date
+                    # Вместо уведомления о блокировке — о перезапуске
+                    $lastBlockedToastTime = Get-Date
+                    Show-Toast 'Десктоп Claude перезапущен' 'Его встроенный Claude Code ходил мимо прокси. Теперь — через прокси.'
+                }
+            }
             $isBlockedToastCooledDown = ((Get-Date) - $lastBlockedToastTime).TotalSeconds -ge $BLOCKED_TOAST_COOLDOWN_S
             if ($blockedClaudeConnection -and $isBlockedToastCooledDown) {
                 $blockedAppName = Split-Path "$($blockedClaudeConnection.Properties[1].Value)" -Leaf
